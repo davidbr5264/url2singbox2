@@ -111,11 +111,49 @@ test("unescaped '+' and '=' padding in a base64 query value survive intact (regr
   assert.ok(e.outbound.tls.ech.config[0].includes("AAj+DQAEAAAAAA=="), `got: ${e.outbound.tls.ech.config[0]}`);
 });
 
-test("ECH with a DNS-reference (://) form is not silently mishandled", () => {
-  const link = "vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@example.com:443?security=tls&sni=example.com&ech=https%3A%2F%2Fexample.com%2Fech#Ech2";
+test("ECH DNS-reference (://) form becomes enabled+query_server_name, like v2rayN", () => {
+  const link = "vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@example.com:443?security=tls&sni=example.com&ech=cloudflare-ech.com%2Bhttps%3A%2F%2Fdns.google%2Fdns-query#Ech2";
   const e = parseVlessLink(link, 0);
-  assert.equal(e.outbound.tls.ech, undefined);
+  assert.deepEqual(e.outbound.tls.ech, { enabled: true, query_server_name: "cloudflare-ech.com" });
   assert.ok(e.warnings.some(w => w.includes("DNS-lookup reference form")));
+  // DNS-fetched ECH needs HTTPS-record (type 65) lookups, so the block rule is dropped.
+  const cfg = buildConfig([e], baseOpts());
+  assert.ok(!cfg.dns.rules.some(r => Array.isArray(r.query_type) && r.query_type.includes(65)));
+  const plain = buildConfig([parseVlessLink("vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@example.com:443?security=none#A", 0)], baseOpts());
+  assert.ok(plain.dns.rules.some(r => Array.isArray(r.query_type) && r.query_type.includes(65)));
+});
+
+test("xhttp / kcp transports are rejected (sing-box has no equivalent; v2rayN refuses too)", () => {
+  for (const t of ["xhttp", "kcp"]) {
+    const e = parseVlessLink(`vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@example.com:443?security=tls&type=${t}&sni=example.com#X`, 0);
+    assert.equal(e.ok, false, t);
+    assert.ok(e.error.includes(t));
+  }
+});
+
+test("VLESS encryption and pcs/vcn produce Xray-only warnings", () => {
+  const e = parseVlessLink("vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@example.com:443?security=tls&encryption=mlkem768x25519plus.native.0rtt.abc&pcs=deadbeef&sni=example.com#X", 0);
+  assert.ok(e.warnings.some(w => w.includes("VLESS encryption")));
+  assert.ok(e.warnings.some(w => w.includes("pcs/vcn")));
+  const ok = parseVlessLink("vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@example.com:443?security=tls&encryption=none&sni=example.com#X", 0);
+  assert.equal(ok.warnings.length, 0);
+});
+
+test("grpc authority feeds SNI when no sni= is given", () => {
+  const e = parseVlessLink("vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@1.2.3.4:443?security=tls&type=grpc&serviceName=g&authority=front.example.com#G", 0);
+  assert.equal(e.outbound.tls.server_name, "front.example.com");
+});
+
+test("http/httpupgrade transports don't invent a host when the link has none", () => {
+  const h = parseVlessLink("vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@1.2.3.4:443?security=tls&type=httpupgrade&sni=s.example.com#H", 0);
+  assert.deepEqual(h.outbound.transport, { type: "httpupgrade", path: "/" });
+  const t = parseVlessLink("vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@1.2.3.4:80?type=tcp&headerType=http#T", 0);
+  assert.deepEqual(t.outbound.transport, { type: "http", path: "/" });
+});
+
+test("internationalized host is converted to punycode", () => {
+  const e = parseVlessLink("vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@bücher.example:443?security=none#I", 0);
+  assert.equal(e.outbound.server, "xn--bcher-kva.example");
 });
 
 test("headerType=http on raw TCP generates sing-box's http transport", () => {
@@ -238,7 +276,39 @@ test("single link is retagged to the bare 'proxy' outbound; multiple links get a
   const cfgMulti = buildConfig([e1, e2], baseOpts());
   const selector = cfgMulti.outbounds.find(o => o.type === "selector");
   assert.ok(selector, "expected a selector outbound for multiple links");
-  assert.equal(selector.outbounds.length, 2);
+  const urltest = cfgMulti.outbounds.find(o => o.type === "urltest");
+  assert.ok(urltest, "expected a urltest outbound alongside the selector (v2rayN BuildSelectorOutbounds)");
+  assert.equal(urltest.tag, "proxy-auto");
+  assert.equal(urltest.outbounds.length, 2);
+  assert.deepEqual(selector.outbounds, ["proxy-auto", ...urltest.outbounds]);
+  assert.equal(selector.default, "proxy-auto");
+});
+
+test("links whose remark collides with reserved tags get de-duplicated", () => {
+  const a = parseVlessLink("vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@a.example:443?security=none#proxy", 0);
+  const b = parseVlessLink("vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@b.example:443?security=none#direct", 1);
+  const cfg = buildConfig([a, b], baseOpts());
+  const tags = cfg.outbounds.map(o => o.tag);
+  assert.equal(new Set(tags).size, tags.length, `duplicate tags: ${tags}`);
+});
+
+test("TUN default reject rules from v2rayN's tun_singbox_rules are present", () => {
+  const e = parseVlessLink("vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@example.com:443?security=none#A", 0);
+  const cfg = buildConfig([e], baseOpts());
+  assert.deepEqual(cfg.route.rules[0], { network: ["udp"], port: [135, 137, 138, 139, 5353], action: "reject" });
+  assert.deepEqual(cfg.route.rules[1], { ip_cidr: ["224.0.0.0/3", "ff00::/8"], action: "reject" });
+});
+
+test("remote geosite-private rule-set uses http_clients, not deprecated download_detour", () => {
+  const e = parseVlessLink("vless://d4b37f8e-d151-4baf-a38f-08553ad4430b@example.com:443?security=none#A", 0);
+  const cfg = buildConfig([e], baseOpts({ useGeositePrivate: true, ruleSetMode: "remote" }));
+  const rs = cfg.route.rule_set[0];
+  assert.equal(rs.type, "remote");
+  assert.ok(!("download_detour" in rs));
+  assert.equal(rs.http_client, "srs-download-http-client");
+  assert.deepEqual(cfg.http_clients, [{ tag: "srs-download-http-client", detour: "direct" }]);
+  const local = buildConfig([e], baseOpts({ useGeositePrivate: true, ruleSetMode: "local" }));
+  assert.equal(local.http_clients, undefined);
 });
 
 // ---------------------------------------------------------------

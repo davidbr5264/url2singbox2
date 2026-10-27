@@ -2,8 +2,10 @@
    Config Forge — vless:// -> sing-box client config (Windows)
    Pure client-side. No network calls, no data leaves the tab.
 
-   Last checked against 2dust/v2rayN @ master (SingboxDnsService.cs,
-   SingboxRoutingService.cs, SingboxOutboundService.cs, Global.cs) — see
+   Last checked against 2dust/v2rayN @ master 57f17d5 (v7.25.6+, 2026-10-20):
+   SingboxDnsService.cs, SingboxRoutingService.cs, SingboxOutboundService.cs,
+   SingboxRulesetService.cs, BaseFmt.cs, VLESSFmt.cs, Global.cs, Sample/ —
+   validated with `sing-box check` on sing-box 1.14.4. See
    README.md's "Sync notes" section for what changed upstream since this
    was first written and what was and wasn't ported over as a result.
    ============================================================ */
@@ -29,6 +31,7 @@ const V2RAYN_PREDEFINED_HOSTS = {
   "engage.cloudflareclient.com": ["162.159.192.1", "2606:4700:d0::a29f:c001"]
 };
 
+const SRS_HTTP_CLIENT_TAG = "srs-download-http-client";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Fixed rather than user-editable — nobody meaningfully needs to change
@@ -107,7 +110,7 @@ function parseDnsAddress(address) {
 const V2RAYN_DNS_PRESETS = {
   bootstrap: ["119.29.29.29", "223.5.5.5", "localhost"],
   direct: ["119.29.29.29", "223.5.5.5", "https://doh.pub/dns-query", "https://dns.alidns.com/dns-query", "localhost"],
-  remote: ["https://cloudflare-dns.com/dns-query", "https://dns.google/dns-query", "https://dns.cloudflare.com/dns-query", "1.1.1.1", "8.8.8.8"]
+  remote: ["https://cloudflare-dns.com/dns-query", "https://dns.google/dns-query", "https://dns.cloudflare.com/dns-query", "https://doh.dns.sb/dns-query", "https://doh.opendns.com/dns-query", "8.8.8.8", "1.1.1.1", "185.222.222.222", "208.67.222.222", "77.88.8.8"]
 };
 
 // Path/process-name conventions differ by OS; the sing-box config.json
@@ -156,8 +159,13 @@ function parseVlessLink(raw, index) {
   }
 
   const uuid = decodeURIComponent(m[1]);
-  const host = m[2] || m[3];
+  let host = m[2] || m[3];
   const isIpv6Host = !!m[2];
+  // v2rayN reads the host via Uri.IdnHost, i.e. internationalized names are
+  // converted to punycode — sing-box needs the ASCII form to dial/resolve.
+  if (/[^\x00-\x7f]/.test(host)) {
+    try { host = new URL("http://" + host).hostname || host; } catch { /* keep as typed */ }
+  }
   const port = parseInt(m[4], 10);
   // URLSearchParams follows application/x-www-form-urlencoded rules, where
   // a literal "+" decodes to a space — correct for form data, wrong for a
@@ -182,6 +190,20 @@ function parseVlessLink(raw, index) {
   let flow = query.get("flow") || "";
   // v2rayN normalizes both vision variants to the same flow value.
   if (flow === "xtls-rprx-vision-udp443") flow = "xtls-rprx-vision";
+  // v2rayN's own sing-box generator refuses these outright (it returns
+  // "Incorrect configuration - kcp/xhttp"): sing-box has no equivalent
+  // transport, so silently emitting raw TCP would give a config that
+  // connects to nothing. Fail loudly instead.
+  if (["xhttp", "splithttp", "kcp", "mkcp"].includes(network)) {
+    return { ok: false, raw, error: `Transport "${network}" isn't supported by sing-box (v2rayN refuses it for sing-box too) — use an Xray core for this link.` };
+  }
+  const encryption = (query.get("encryption") || "none").toLowerCase();
+  if (encryption !== "none") {
+    warnings.push(`encryption="${encryption}" is VLESS encryption, which is Xray-only — sing-box ignores it, so this link will most likely fail to connect.`);
+  }
+  if (query.get("pcs") || query.get("vcn")) {
+    warnings.push("pcs/vcn (certificate pinning / verify-by-name) are Xray-only and have no effect in sing-box — the certificate is validated normally instead.");
+  }
   const sni = query.get("sni") || query.get("peer") || "";
   const fp = query.get("fp") || "";
   const alpnParam = query.get("alpn");
@@ -266,30 +288,27 @@ function parseVlessLink(raw, index) {
       type: "grpc",
       service_name: query.get("serviceName") || query.get("path") || ""
     };
+    // v2rayN falls back to the gRPC authority for SNI (FillOutboundTls);
+    // sing-box's grpc transport itself has no authority field.
+    transportHost = query.get("authority") || "";
   } else if (network === "http" || network === "h2") {
-    transportHost = query.get("host") || sni || outbound.server;
-    outbound.transport = {
-      type: "http",
-      host: [transportHost],
-      path: query.get("path") || "/"
-    };
+    // Host is only emitted when the link carries one (v2rayN: null if empty);
+    // sing-box defaults to the server address itself.
+    transportHost = query.get("host") || "";
+    outbound.transport = { type: "http", ...(transportHost ? { host: [transportHost] } : {}), path: query.get("path") || "/" };
   } else if (network === "httpupgrade") {
-    transportHost = query.get("host") || sni || outbound.server;
-    outbound.transport = {
-      type: "httpupgrade",
-      host: transportHost,
-      path: query.get("path") || "/"
-    };
+    transportHost = query.get("host") || "";
+    outbound.transport = { type: "httpupgrade", ...(transportHost ? { host: transportHost } : {}), path: query.get("path") || "/" };
   } else if (network === "tcp" || network === "raw" || network === "") {
     // v2rayN's own FillOutboundTransport: raw TCP with headerType=http isn't
     // dropped — it's generated as sing-box's "http" transport (the same
     // shape as network=http/h2 below), reusing the link's host/path.
     const headerType = query.get("headerType");
     if (headerType === "http") {
-      transportHost = query.get("host") || sni || outbound.server;
+      transportHost = query.get("host") || "";
       outbound.transport = {
         type: "http",
-        host: [transportHost],
+        ...(transportHost ? { host: [transportHost] } : {}),
         path: query.get("path") || "/"
       };
     } else if (headerType && headerType !== "none") {
@@ -318,7 +337,15 @@ function parseVlessLink(raw, index) {
     // ECH config from a DNS record at request time) isn't handled here.
     if (echParam) {
       if (echParam.includes("://")) {
-        warnings.push(`ech="${echParam}" uses the DNS-lookup reference form, which isn't supported yet — only an inline base64 ECH config is.`);
+        // v2rayN's ParseEchParam(): "[query_server_name+]dns-server-url". The
+        // outbound only gets enabled + query_server_name — the DNS-server part
+        // is parsed but discarded upstream too; sing-box fetches the ECH config
+        // (HTTPS record) through its own DNS router.
+        const plus = echParam.indexOf("+");
+        const queryName = plus > 0 ? echParam.slice(0, plus) : "";
+        tls.ech = { enabled: true };
+        if (queryName) tls.ech.query_server_name = queryName;
+        warnings.push("ech uses the DNS-lookup reference form — sing-box will fetch the ECH config via its own DNS (the DNS-server part of the value is ignored, same as v2rayN).");
       } else {
         tls.ech = { enabled: true, config: [`-----BEGIN ECH CONFIGS-----\n${echParam}\n-----END ECH CONFIGS-----`] };
       }
@@ -531,8 +558,11 @@ function buildConfig(entries, opts) {
   const bypassApps = opts.bypassApps || { processNames: [] };
   const hasBypassApps = bypassApps.processNames.length > 0;
 
-  // dedupe tags
-  const seen = new Map();
+  // dedupe tags — "proxy", "proxy-auto" and "direct" are reserved for the
+  // selector / urltest / direct outbounds this builder adds itself, so a link
+  // whose remark sanitizes to one of them gets a numeric suffix instead of
+  // producing a duplicate tag.
+  const seen = new Map([["proxy", 1], ["proxy-auto", 1], ["direct", 1]]);
   outbounds.forEach(o => {
     const base = o.tag;
     let n = seen.get(base) || 0;
@@ -624,8 +654,15 @@ function buildConfig(entries, opts) {
   dnsRules.push(
     { server: "remote_dns", strategy, clash_mode: "Global" },
     { server: "direct_dns", strategy, clash_mode: "Direct" },
-    { action: "predefined", rcode: "NOERROR", query_type: [64, 65] }
   );
+  // v2rayN's BlockBindingQuery (default on): answer SVCB/HTTPS (64/65)
+  // queries empty so clients can't learn ECH/alt-svc hints that bypass the
+  // proxy path. Skipped when a link relies on DNS-fetched ECH, which needs
+  // exactly those HTTPS-record lookups to work.
+  const echViaDns = outbounds.some(o => o.tls && o.tls.ech && !o.tls.ech.config);
+  if (!echViaDns) {
+    dnsRules.push({ action: "predefined", rcode: "NOERROR", query_type: [64, 65] });
+  }
   if (opts.blockAaaaQuery) {
     // v2rayN's BlockAAAAQuery (off by default) — answers every AAAA query
     // with an empty NOERROR instead of forwarding it, for people who want
@@ -677,12 +714,26 @@ function buildConfig(entries, opts) {
   // ---------- outbounds ----------
   const finalOutbounds = [...outbounds];
   if (useSelector) {
-    finalOutbounds.unshift({
-      type: "selector",
-      tag: proxyTag,
-      outbounds: outbounds.map(o => o.tag),
-      default: outbounds[0].tag
-    });
+    // Mirrors v2rayN's BuildSelectorOutbounds(): a urltest "<proxy>-auto"
+    // (lowest-latency pick) is offered first in the manual selector, which
+    // defaults to it.
+    const autoTag = `${proxyTag}-auto`;
+    const nodeTags = outbounds.map(o => o.tag);
+    finalOutbounds.unshift(
+      {
+        type: "selector",
+        tag: proxyTag,
+        outbounds: [autoTag, ...nodeTags],
+        default: autoTag,
+        interrupt_exist_connections: false
+      },
+      {
+        type: "urltest",
+        tag: autoTag,
+        outbounds: nodeTags,
+        interrupt_exist_connections: false
+      }
+    );
   } else if (outbounds.length === 1) {
     outbounds[0].tag = proxyTag;
   }
@@ -695,7 +746,9 @@ function buildConfig(entries, opts) {
         type: "remote",
         format: "binary",
         url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-private.srs",
-        download_detour: "direct"
+        // sing-box 1.14 deprecated rule-set download_detour (removed later) in
+        // favour of a shared http_clients entry — see top-level http_clients.
+        http_client: SRS_HTTP_CLIENT_TAG
       }
     : {
         tag: "geosite-private",
@@ -718,6 +771,13 @@ function buildConfig(entries, opts) {
     // first address with systemd-resolved as a DNS upstream, and since
     // every prefix here is a /30 or /126, matching the prefix would also
     // drop every system DNS lookup through that resolver.
+    // v2rayN's embedded tun_singbox_rules: drop Windows-discovery/mDNS noise
+    // (NetBIOS/SMB-adjacent UDP 135/137/138/139 and 5353) and multicast
+    // ranges at the top of the rule list whenever TUN is on.
+    routeRules.push(
+      { network: ["udp"], port: [135, 137, 138, 139, 5353], action: "reject" },
+      { ip_cidr: ["224.0.0.0/3", "ff00::/8"], action: "reject" }
+    );
     const tunAddrs = [opts.tunAddr].filter(Boolean).map(toSingleAddressPrefix);
     if (tunAddrs.length) {
       routeRules.push({ ip_cidr: tunAddrs, action: "reject", method: "drop" });
@@ -809,9 +869,14 @@ function buildConfig(entries, opts) {
     inbounds,
     outbounds: finalOutbounds,
     endpoints: [],
-    route,
-    experimental
+    route
   };
+  if (opts.useGeositePrivate && opts.ruleSetMode === "remote") {
+    // Rule-set downloads go direct (not via the tunnel) — same intent as the
+    // old download_detour:"direct".
+    config.http_clients = [{ tag: SRS_HTTP_CLIENT_TAG, detour: "direct" }];
+  }
+  config.experimental = experimental;
 
   return config;
 }
